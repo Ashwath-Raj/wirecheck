@@ -35,7 +35,9 @@ from .claims import (
     _test_outcome,
     finished,
     handoff,
+    moves_files,
     quiet_subagent,
+    settled,
     subagent_log,
 )
 
@@ -172,8 +174,9 @@ def follow(
     With the path of the `session` log, what its `Task`/`Agent` subagents ran is read from their own logs.
     """
     calls: dict[str, tuple[str, str]] = {}
-    given_to: dict[str, tuple] = {}  # tool use id -> (line, moves then, what a `Task`/`Agent` call was given)
-    waiting: dict[str, tuple] = {}  # agent id -> (state before it was launched, moves then) while it runs
+    # tool use id -> (line, moves then, what it was given) of `Task`/`Agent` calls without an answer yet
+    given_to: dict[str, tuple] = {}
+    waiting: dict[str, tuple] = {}  # agent id -> (state before it was launched, moves then, folder) while it runs
     spans: dict[str, list] = {}  # agent id -> [line it started, line it finished or None]
     answered: set[str] = set()
     quiet: dict[str, bool] = {}
@@ -182,6 +185,8 @@ def follow(
 
     def alone(agent: str, start: int, end: int) -> bool:
         """Whether no other subagent that may have edited or run tests was running between `start` and `end`."""
+        if given_to:  # one that runs in the foreground, and whose log is not known before it answers
+            return False
         for other, (began, ended) in spans.items():
             if other != agent and began < end and (ended is None or ended > start):
                 if other not in quiet:
@@ -227,12 +232,13 @@ def follow(
                 if agent not in waiting:
                     continue
                 spans[agent][1] = n
-                before, then = waiting.pop(agent)
+                before, then, folder = waiting.pop(agent)
                 answered.add(agent)
                 if not (
                     completed
                     and then == moves
                     and alone(agent, spans[agent][0], n)
+                    and settled(session, agent, folder)
                     and _replay(state, subagent_log(session, agent), before)
                 ):
                     state.test(None)  # it may have run the tests after what this session did meanwhile
@@ -253,6 +259,7 @@ def follow(
             if touched and not text.startswith(_INTERRUPTED):
                 yield stop()
             touched, handed_back = [], False
+            given_to.clear()  # interrupted
             continue
         if entry.get("type") == "assistant":
             day, where = str(entry.get("timestamp") or day)[:10], str(entry.get("cwd") or where)
@@ -288,18 +295,21 @@ def follow(
                 )
                 if how:
                     spans[how[1]] = [start, n if how[0] == "completed" else None]
+                if (given_to or waiting) and call[0] == "shell" and moves_files(call[1]):
+                    moves += 1
                 if not (
                     how
                     and how[0] == "completed"
                     and then == moves  # nothing else changed while it ran
                     and alone(how[1], start, n)
+                    and settled(session, how[1], how[2])
                     and _replay(state, subagent_log(session, how[1]))
                 ):
                     _answer(state, touched, *call, _content_text(b.get("content")), bool(b.get("is_error")))
                 if (state.result, state.changed) != before[:2]:
                     moves += 1
                 if how and how[0] == "async_launched":
-                    waiting[how[1]] = (before, moves)
+                    waiting[how[1]] = (before, moves, how[2])
     if touched and handed_back:
         yield stop()
 

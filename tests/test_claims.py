@@ -1438,6 +1438,112 @@ def test_a_resumed_subagent_is_unknown(tmp_path):
     assert _tests_pass(tmp_path, _MAIN_EDIT, _hand_off()) == "unknown"
 
 
+def _call(tid, agent):
+    """A foreground hand-off as two steps, so that two of them can overlap: the call, then its answer."""
+    call, answer = _hand_off(tid, agent)
+    return [call], [answer]
+
+
+@pytest.mark.parametrize("b_log", [_SUB_EDIT, None])
+def test_a_parallel_subagent_that_has_not_answered_yet_may_have_edited(tmp_path, b_log):
+    # A's tests pass and A answers first, while B is still at work: which came last is unknown.
+    _sub_log(tmp_path, _SUB_EDIT, _sub_run())
+    if b_log:
+        _sub_log(tmp_path, b_log, agent="a2")
+    (a, a_done), (b, b_done) = _call("h", "a1"), _call("h2", "a2")
+    assert _tests_pass(tmp_path, _MAIN_EDIT, a, b, a_done, b_done) == "unknown"
+    assert _tests_pass(tmp_path, _MAIN_EDIT, b, a, a_done, b_done) == "unknown"
+
+
+def test_a_parallel_subagent_that_only_read_does_not_block(tmp_path):
+    _sub_log(tmp_path, _sub_run())
+    _sub_log(tmp_path, [_tool("r", "Read", {"file_path": "app.py"}), _result("r", "x = 1")], agent="a2")
+    (a, a_done), (b, b_done) = _call("h", "a1"), _call("h2", "a2")
+    assert _tests_pass(tmp_path, _MAIN_EDIT, a, b, b_done, a_done) == "backed"
+
+
+_TREE_COMMANDS = [
+    "git stash",
+    "git checkout HEAD~1 -- app.py",
+    "git -C /repo reset --hard",
+    "cd /repo && git pull",
+    "git restore app.py",
+    "mv new.py app.py",
+    "rm app.py",
+    "Remove-Item app.py",
+]
+
+
+@pytest.mark.parametrize("command", _TREE_COMMANDS)
+def test_a_command_that_changes_the_files_while_a_subagent_runs(tmp_path, command):
+    _sub_log(tmp_path, _sub_run())
+    moved = [_tool("g", "Bash", {"command": command}), _result("g", "")]
+    background = [_MAIN_EDIT, _hand_off(status="async_launched")]
+    assert _tests_pass(tmp_path, *background, moved, _notice()) == "unknown"  # by this session
+    _sub_log(tmp_path, moved, agent="a2")
+    other = _hand_off("h2", "a2", "async_launched")
+    assert _tests_pass(tmp_path, *background, other, _notice("a2"), _notice()) == "unknown"  # by another subagent
+
+
+@pytest.mark.parametrize("command", ["git status", "git diff", "git stash list", "git log --grep checkout", "ls"])
+def test_a_command_that_changes_no_files_does_not_block(tmp_path, command):
+    _sub_log(tmp_path, _sub_run())
+    looked = [_tool("g", "Bash", {"command": command}), _result("g", "")]
+    assert _tests_pass(tmp_path, _MAIN_EDIT, _hand_off(status="async_launched"), looked, _notice()) == "backed"
+
+
+def test_an_edit_that_ends_while_a_subagent_runs(tmp_path):
+    # Both calls are in one message, and the edit's line comes first.
+    _sub_log(tmp_path, _sub_run())
+    (edit, edited), (call, done) = _MAIN_EDIT, _hand_off()
+    assert _tests_pass(tmp_path, [edit, call, edited, done]) == "unknown"
+
+
+_NESTED = [_tool("n", "Agent", {"prompt": "fix"}), _result("n", "Async agent launched successfully")]
+_NESTED[1]["toolUseResult"] = {"status": "async_launched", "agentId": "a9"}
+
+
+@pytest.mark.parametrize(
+    "steps, status",
+    [
+        ([_sub_run("git checkout -b fix && pytest -q")], "backed"),  # the tests ran on the new files
+        ([[_tool("g", "Bash", {"command": "git checkout -b x"}), _result("g", "")], _sub_run()], "backed"),
+        ([_sub_run(), [_tool("g", "Bash", {"command": "git checkout -- app.py"}), _result("g", "")]], "unknown"),
+        ([_sub_run("git stash && pytest -q; git stash pop")], "unknown"),
+        ([[_tool("g", "Bash", {"command": "git stash"}), _result("g", "")], _sub_run()], "unknown"),
+        ([_NESTED, _sub_run()], "unknown"),  # its own subagent may still be at work
+    ],
+)
+def test_what_else_the_subagent_did(tmp_path, steps, status):
+    _sub_log(tmp_path, *steps)
+    assert _tests_pass(tmp_path, _MAIN_EDIT, _hand_off()) == status
+
+
+def test_a_subagent_in_another_folder_is_unknown(tmp_path):
+    # An agent's own definition can give it a worktree, which the call does not show.
+    def at(folder, steps):
+        return [{**e, "cwd": folder} for e in steps]
+
+    for folder, status in (("/repo", "backed"), ("/repo/.claude/worktrees/agent-a1", "unknown")):
+        _sub_log(tmp_path, at(folder, _sub_run()))
+        assert _tests_pass(tmp_path, _MAIN_EDIT, at("/repo", _hand_off())) == status
+        steps = [at("/repo", _hand_off(status="async_launched")), _notice()]
+        assert _tests_pass(tmp_path, _MAIN_EDIT, *steps) == status
+
+
+def test_a_background_subagent_in_a_worktree_does_not_end_the_task(tmp_path):
+    _sub_log(tmp_path, _sub_run())
+    given = {"prompt": "test", "isolation": "worktree"}
+    assert _tests_pass(tmp_path, _MAIN_EDIT, _hand_off(status="async_launched", given=given), _notice()) == "unknown"
+
+
+def test_a_cut_off_subagent_log_is_unknown(tmp_path):
+    _sub_log(tmp_path, _sub_run())
+    log = tmp_path / "t" / "subagents" / "agent-a1.jsonl"
+    log.write_text(log.read_text() + '\n{"type": "assistant", "message": {"role": "assi')
+    assert _tests_pass(tmp_path, _MAIN_EDIT, _hand_off()) == "unknown"
+
+
 def test_a_report_that_its_background_subagent_finished_is_not_a_new_task(tmp_path):
     # The notice used to end the task, so the edit was lost and "All tests pass" read as contradicted.
     assert _tests_pass(tmp_path, _MAIN_EDIT, _hand_off(status="async_launched"), _notice()) == "unknown"

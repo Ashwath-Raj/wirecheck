@@ -16,6 +16,8 @@
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
 
 **Fewer false alarms**
+- The claim check and `wirecheck trust` read the test runs of a Claude Code subagent from its own log (#381). They count
+  only when nothing else could have changed the files meanwhile; otherwise the answer stays `unknown`.
 - WC103 knows that `from app import Net` gives a class when `app/__init__.py` imports it from `Net.py` (#279).
 - WC103 leaves an attribute alone that `hasattr`, `except AttributeError` or `pytest.raises(AttributeError)` guards, and
   one that another copy of the module defines, such as a file next to a script (#279).

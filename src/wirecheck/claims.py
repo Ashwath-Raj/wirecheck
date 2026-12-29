@@ -149,6 +149,14 @@ _NEVER_TESTS = re.compile(
 _SHELL_EDIT = re.compile(
     r"\b(?:sed|perl)\s+-\w*i|\bgit\s+apply\b|\bpatch\s+-|\b(?:set|add)-content\b|\bout-file\b", re.I
 )
+# Commands that change files in a way that `_SHELL_EDIT` and `_written` do not tell.
+_MOVES_FILES = re.compile(
+    r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+(?:stash\b(?!\s+(?:list|show|drop|clear))|(?:checkout|switch)\b(?!\s+-[bc]\b)|"
+    r"(?:restore|reset|pull|merge|rebase|cherry-pick|revert|am|clean|rm|mv)\b)|"
+    r"(?:^|[;&|(\n])\s*(?:sudo\s+)?(?:rm|mv|cp|rsync|del|(?:remove|move|copy|rename)-item)\s",
+    re.I,
+)
+_STASH = re.compile(r"\bgit\b[^;&|\n]*\sstash\b(?!\s+(?:list|show|drop|clear|pop|apply))")
 _INSTALLS = {"install", "add", "sync", "lock", "uninstall", "remove", "ci"}
 _PACKAGE_MANAGERS = {"npm", "pnpm", "yarn", "bun", "uv", "poetry", "pipenv", "pdm", "cargo", "apt", "apt-get", "brew"}
 _RUN_PREFIXES = {"uv", "poetry", "pipenv", "pdm", "hatch", "pixi", "rye"}
@@ -416,16 +424,17 @@ def subagent_log(session: str | Path, agent: str) -> Path:
     return Path(session).with_suffix("") / "subagents" / f"agent-{agent}.jsonl"
 
 
-def handoff(entry: dict, given: object) -> tuple[str, str] | None:
-    """How a `Task`/`Agent` hand-off ran ("completed", or "async_launched" in the background) and the id of its
-    log, or None when no log of this session can show what it ran."""
+def handoff(entry: dict, given: object) -> tuple[str, str, str | None] | None:
+    """How a `Task`/`Agent` hand-off ran ("completed", or "async_launched" in the background), the id of its log and
+    the folder it was started from (None for a worktree of its own), or None when no log can show what it ran."""
     result = entry.get("toolUseResult")
-    if not isinstance(result, dict) or not isinstance(given, dict) or given.get("isolation"):
-        return None  # a run in another worktree says nothing about this one
+    if not isinstance(result, dict) or not isinstance(given, dict):
+        return None
     agent, status = result.get("agentId"), result.get("status")
     if not isinstance(agent, str) or not _AGENT_ID.fullmatch(agent) or status not in ("completed", "async_launched"):
         return None
-    return status, agent
+    apart = given.get("isolation") or result.get("worktreePath")
+    return status, agent, None if apart else str(entry.get("cwd") or "")
 
 
 def finished(entry: dict) -> list[tuple[str, bool]]:
@@ -452,8 +461,59 @@ def finished(entry: dict) -> list[tuple[str, bool]]:
     ]
 
 
+def moves_files(command: str) -> bool:
+    """Whether a command changes files without writing them itself, such as `git checkout -- a.py` or `rm a.py`."""
+    from .trust import _bare
+
+    return bool(_MOVES_FILES.search(_bare(command)))
+
+
+def settled(session: str | Path, agent: str, folder: str | None) -> bool:
+    """Whether the test runs in a subagent's log tell about the files that it left in `folder`.
+
+    Not when it worked in another folder (a worktree, which an agent's own definition can ask for), when its log is
+    cut off, when a subagent of its own was left running, or when it moved files after a test or stashed them.
+    """
+    if folder is None:
+        return False
+    try:
+        lines = subagent_log(session, agent).read_text(encoding="utf-8-sig", errors="replace").split("\n")
+    except OSError:
+        return False
+    began, tested = "", False
+    for raw in map(str.strip, lines):
+        if not raw:
+            continue
+        if not raw.endswith("}"):
+            return False
+        if began and '"tool_use"' not in raw and '"async_launched"' not in raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(entry, dict):
+            continue
+        began = began or str(entry.get("cwd") or "")
+        if folder and began and began != folder:
+            return False
+        result, msg = entry.get("toolUseResult"), entry.get("message")
+        if isinstance(result, dict) and result.get("status") == "async_launched":
+            return False
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict) or b.get("type") != "tool_use" or b.get("name") not in _SHELL_TOOLS:
+                continue
+            given = b.get("input")
+            command = str(given.get("command") or "") if isinstance(given, dict) else ""
+            if _STASH.search(command) or (tested and moves_files(command)):
+                return False
+            tested = tested or bool(_test_command(command))
+    return True
+
+
 def quiet_subagent(session: str | Path, agent: str) -> bool:
-    """Whether a subagent's own log shows a read-only run: no code edit, no command that writes a file or may be a
+    """Whether a subagent's own log shows a read-only run: no code edit, no command that changes files or may be a
     test, and no subagent of its own. Another subagent running at the same time then cannot change what tests show."""
     try:
         lines = subagent_log(session, agent).read_text(encoding="utf-8-sig", errors="replace").splitlines()
@@ -478,7 +538,12 @@ def quiet_subagent(session: str | Path, agent: str) -> bool:
                 (name in _EDIT_TOOLS and not _edited_path(given).lower().endswith(_PROSE))
                 or (
                     name in _SHELL_TOOLS
-                    and (_SHELL_EDIT.search(command) or _written(command) or _test_command(command))
+                    and (
+                        _SHELL_EDIT.search(command)
+                        or _written(command)
+                        or moves_files(command)
+                        or _test_command(command)
+                    )
                 )
                 or _DELEGATES.search(name)
             ):
@@ -514,7 +579,9 @@ def _read_task(
     prompts = 0
     shell_edit: float = -1
     handoffs: dict[str, tuple[int, dict]] = {}  # tool use id -> (line, what the `Task`/`Agent` call was given)
-    waiting: dict[str, tuple[str, int]] = {}  # agent id -> (tool use id, line) of a subagent running in this task
+    open_calls: set[str] = set()  # tool use ids of `Task`/`Agent` calls without an answer yet
+    acting: set[str] = set()  # tool use ids of this session's edits, tests and other commands that change files
+    waiting: dict[str, tuple[str, int, str | None]] = {}  # agent id -> (tool use id, line, folder) while it runs
     spans: dict[str, list] = {}  # agent id -> [line it started, line it finished or None]
     answered: set[str] = set()  # finished; a later report about them is not a prompt either
     activity: list[float] = []  # lines where this session edited or ran something that may be a test, in any task
@@ -524,6 +591,8 @@ def _read_task(
 
     def alone(agent: str, start: int, end: int) -> bool:
         """Whether no other subagent that may have edited or run tests was running between `start` and `end`."""
+        if open_calls:  # one that runs in the foreground, and whose log is not known before it answers
+            return False
         for other, (began, ended) in spans.items():
             if other != agent and began < end and (ended is None or ended > start):
                 if other not in quiet:
@@ -532,9 +601,11 @@ def _read_task(
                     return False
         return True
 
-    def adopt(tid: str, agent: str, at: int) -> None:
+    def adopt(tid: str, agent: str, at: int, folder: str | None) -> None:
         """Count the test runs in a subagent's own log as runs of this session, made where its answer arrived."""
         nonlocal shell_edit, sub_edit, sub_checked_edit
+        if not settled(path, agent, folder):
+            return
         try:
             _, sub_edits, sub_runs, _, sub_shell_edit, sub_prompts = _read_task(subagent_log(path, agent), True)
         except OSError:
@@ -542,7 +613,8 @@ def _read_task(
         if sub_runs is None or sub_prompts != 1:  # a resumed subagent may have run more after it answered
             return
         calls.pop(tid, None)
-        activity.append(at)
+        if sub_runs or sub_edits or sub_shell_edit:
+            activity.append(at)
         # Runs before the subagent's own last edit stay stale, and its edits make the runs before them stale.
         delegated.extend((at if run.after_last_edit else at - 1, run) for run in sub_runs)
         paths = [f.path.lower() for f in sub_edits]
@@ -569,7 +641,7 @@ def _read_task(
                 for agent, completed in done:
                     if agent not in waiting:
                         continue
-                    tid, start = waiting.pop(agent)
+                    tid, start, folder = waiting.pop(agent)
                     answered.add(agent)
                     spans[agent][1] = i
                     # An edit or test run here, or by another subagent, while it ran may come before or after its tests.
@@ -577,7 +649,7 @@ def _read_task(
                     # Until its log says otherwise, it may have run the tests up to now, after what was done meanwhile.
                     calls[tid], checks[tid] = (i, "Agent", False, False), (i, {"maybe": (False, False)})
                     if completed and not busy:
-                        adopt(tid, agent, i)
+                        adopt(tid, agent, i, folder)
                 continue
             if not isinstance(msg := entry.get("message"), dict):
                 continue
@@ -604,6 +676,7 @@ def _read_task(
                 report, incomplete = "", False
                 delegated.clear()
                 sub_edit = sub_checked_edit = -1.0
+                open_calls.clear()  # interrupted
                 changes.clear()
                 calls.clear()
                 results.clear()
@@ -633,14 +706,20 @@ def _read_task(
                         changes.append((i, tid, inp))
                         if not _edited_path(inp).lower().endswith(_PROSE):
                             activity.append(i)
+                            acting.add(tid)
                     elif name in _SHELL_TOOLS:
                         command = str(inp.get("command") or "")
                         if _SHELL_EDIT.search(command) or _written(command):
                             shell_edit = i
                             activity.append(i)
+                            acting.add(tid)
                         if cmd := _test_command(command):
                             calls[tid] = (i, *cmd)
                             activity.append(i)
+                            acting.add(tid)
+                        if tid not in acting and moves_files(command):
+                            activity.append(i)
+                            acting.add(tid)
                         if tools := _check_commands(command):
                             checks[tid] = (i, tools)
                     elif _DELEGATES.search(name):
@@ -648,12 +727,16 @@ def _read_task(
                         checks[tid] = (i, {"maybe": (False, False)})
                         if name in ("Task", "Agent") and not nested:
                             handoffs[tid] = (i, inp)
+                            open_calls.add(tid)
                         else:
                             activity.append(i)
                     elif re.search(r"diagnostic|lint|type_?check", name, re.I):  # an editor's own type checker
                         checks[tid] = (i, {"maybe": (False, False)})
                 elif c.get("type") == "tool_result":
                     tid = str(c.get("tool_use_id") or "")
+                    open_calls.discard(tid)
+                    if tid in acting:  # it may have ended while a subagent was running
+                        activity.append(i)
                     if c.get("is_error"):
                         failed_edits.add(tid)
                     if tid in calls and not _DELEGATES.search(calls[tid][1]):  # a subagent's word is not a test log
@@ -670,10 +753,10 @@ def _read_task(
                         if how[0] == "completed":
                             spans[how[1]] = [start, i]
                             if not any(pos >= start for pos in activity) and alone(how[1], start, i):
-                                adopt(tid, how[1], i)
+                                adopt(tid, how[1], i, how[2])
                         else:
                             spans[how[1]] = [start, None]
-                            waiting[how[1]] = (tid, start)
+                            waiting[how[1]] = (tid, start, how[2])
                     elif tid in handoffs and tid in calls:  # no log of this session shows what it did
                         activity.append(i)
                     if tid in checks:

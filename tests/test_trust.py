@@ -280,6 +280,40 @@ def test_another_subagent_running_at_the_same_time(tmp_path, other, expected):
     assert with_subagent(tmp_path, [sh("pytest -q", GREEN)], *steps) == expected
 
 
+@pytest.mark.parametrize("b_log", [[edit()], None])
+def test_a_parallel_subagent_that_has_not_answered_yet_may_have_edited(tmp_path, b_log):
+    if b_log:
+        lines = [{**e, "isSidechain": True} for step in [prompt("fix"), *b_log, say()] for e in step]
+        write_log(tmp_path / "s" / "subagents", lines, name="agent-a2.jsonl")
+    (a, a_done), (b, b_done) = hand_off("a1"), hand_off("a2")
+    steps = [edit(), [a], [b], [a_done], [b_done]]
+    assert with_subagent(tmp_path, [sh("pytest -q", GREEN)], *steps) == UNCLEAR
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [("git checkout HEAD~1 -- app.py", UNCLEAR), ("git reset --hard", UNCLEAR), ("git log", PASSED)],
+)
+def test_a_command_that_changes_the_files_while_a_subagent_runs(tmp_path, command, expected):
+    steps = [edit(), hand_off(status="async_launched"), sh(command), notice()]
+    assert with_subagent(tmp_path, [sh("pytest -q", GREEN)], *steps) == expected
+
+
+def test_a_subagent_whose_log_does_not_settle_it(tmp_path):
+    nested = tool("Agent", {"prompt": "fix"}, "Async agent launched successfully")
+    nested[1]["toolUseResult"] = {"status": "async_launched", "agentId": "a9"}
+    green = sh("pytest -q", GREEN)
+    for sub in ([nested, green], [green, sh("git checkout -- app.py")], [sh("git stash"), green]):
+        assert with_subagent(tmp_path, sub, edit(), hand_off()) == UNCLEAR
+    elsewhere = [{**e, "cwd": "/repo/.claude/worktrees/agent-a1"} for e in green]
+    call = [{**e, "cwd": "/repo"} for e in hand_off()]
+    assert with_subagent(tmp_path, [elsewhere], edit(), call) == UNCLEAR
+    assert with_subagent(tmp_path, [green], edit(), hand_off()) == PASSED
+    log = tmp_path / "s" / "subagents" / "agent-a1.jsonl"
+    log.write_bytes(log.read_bytes() + b'{"type": "assistant", "mess')
+    assert with_subagent(tmp_path, None, edit(), hand_off()) == UNCLEAR
+
+
 def test_a_forked_subagent_and_one_that_finishes_after_the_next_prompt(tmp_path):
     started = tool("Agent", {"prompt": "fork"}, "Fork started")
     started[1]["message"]["content"].append({"type": "text", "text": "You are a fork. Run the tests."})
