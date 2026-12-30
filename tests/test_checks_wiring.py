@@ -139,9 +139,11 @@ def test_wc302_new_module_never_imported(repo):
 
 
 def test_wc302_skips_locustfile_but_not_an_unused_neighbor(repo):
+    locustfile = "from locust import HttpUser\n\nclass WebsiteUser(HttpUser):\n    pass\n"
     repo.write(
         {
-            "locustfile.py": "from locust import HttpUser\n\nclass WebsiteUser(HttpUser):\n    pass\n",
+            "locustfile.py": locustfile,
+            "load/locustfile.py": locustfile,
             "unused.py": "def run(): pass\n",
         }
     )

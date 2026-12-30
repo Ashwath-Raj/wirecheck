@@ -46,6 +46,7 @@ DEFAULT_ENTRY_GLOBS = [
     "tasks.py",
     "fabfile.py",
     "locustfile.py",
+    "*/locustfile.py",
     "manage.py",
     "conftest.py",
     "*/conftest.py",
