@@ -138,6 +138,17 @@ def test_wc302_new_module_never_imported(repo):
     assert not findings_for(repo.check(), "WC301")  # reported once, at module level
 
 
+def test_wc302_skips_locustfile_but_not_an_unused_neighbor(repo):
+    repo.write(
+        {
+            "locustfile.py": "from locust import HttpUser\n\nclass WebsiteUser(HttpUser):\n    pass\n",
+            "unused.py": "def run(): pass\n",
+        }
+    )
+    (finding,) = findings_for(repo.check(), "WC302")
+    assert "`unused`" in finding.message
+
+
 def test_wc302_is_an_error_when_every_sibling_is_imported(tmp_path):
     from helpers_repo import Repo
 
