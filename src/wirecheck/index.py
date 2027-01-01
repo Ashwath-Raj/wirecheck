@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import Config, cache_dir
-from .gitdiff import StagedTree, decode_source
+from .gitdiff import PYTHON_SUFFIXES, StagedTree, decode_source
 from .model import (
     AttrRef,
     CallSite,
@@ -67,10 +67,10 @@ _CONFIG_SLASH_HANDLER_RE = re.compile(
 )
 _NON_SYMBOL_EXTS = {
     "cfg", "conf", "css", "csv", "env", "gif", "gz", "htm", "html", "ico", "ini", "jpeg", "jpg",
-    "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
+    "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "pyw", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 59
+_CACHE_SCHEMA = 74
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -316,6 +316,7 @@ def module_name_for(rel: str, source_roots: list[str]) -> str:
         if sr != "." and rel.startswith(sr + "/") and len(sr) > len(best):
             best = sr
     inner = rel[len(best) + 1 :] if best else rel
+    # Only .py is importable. Keep the .pyw suffix so GUI scripts go into index.scripts.
     parts = inner[:-3].split("/") if inner.endswith(".py") else inner.split("/")
     if parts and parts[-1] == "__init__":
         parts = parts[:-1]
@@ -529,7 +530,7 @@ class ProjectIndex:
         return self._ref_names.get(name, set())
 
     def importers_of(self, target: str) -> set[str]:
-        """Modules that import `target` (as a module, from it, or one of its submodules)."""
+        """Modules and scripts that import `target` (as a module, from it, or one of its submodules)."""
         module = self.modules.get(target)
         sibling_dir = None
         if module is not None and "." in target and not module.is_package:
@@ -538,7 +539,7 @@ class ProjectIndex:
                 sibling_dir = parent
         bare_target = target.rsplit(".", 1)[-1]
         out: set[str] = set()
-        for m in self.modules.values():
+        for m in (*self.modules.values(), *self.scripts.values()):
             # Running a script adds its own directory to the import path.
             same_script_dir = sibling_dir is not None and _parent(m.path) == sibling_dir
             for imp in m.imports:
@@ -819,8 +820,10 @@ class ProjectIndex:
             return None
         return owner, spec, info.method_kinds.get(name, "instance"), sym
 
-    def constructor_spec(self, class_fq: str, _seen: frozenset[str] = frozenset()) -> tuple[ParamSpec, str] | None:
-        """Parameters accepted by `Class(...)`, and how to bind them; None when unknowable.
+    def constructor_spec(
+        self, class_fq: str, _seen: frozenset[str] = frozenset(), *, direct_init: bool = False
+    ) -> tuple[ParamSpec, str] | None:
+        """Parameters accepted by `Class(...)` or a direct initializer call; None when unknowable.
 
         Returns (spec, mode) where mode is "init" (bind skipping self), "fields" (only reject
         unknown keywords and surplus positionals), "dict" (a TypedDict: only reject unknown
@@ -830,7 +833,7 @@ class ProjectIndex:
         if entry is None or class_fq in _seen:
             return None
         mod, info = entry
-        if info.dynamic or "__new__" in info.methods:
+        if info.dynamic or (not direct_init and "__new__" in info.methods):
             return None
         if "__init__" in info.methods:
             sym = mod.symbols.get(f"{info.name}.__init__")
@@ -851,7 +854,7 @@ class ProjectIndex:
                 if b.kind == "builtin" and b.fq in _DICT_BASES:
                     mode = "dict"  # a TypedDict also takes a mapping positionally
                 if b.kind == "class":
-                    parent = self.constructor_spec(b.fq, _seen | {class_fq})
+                    parent = self.constructor_spec(b.fq, _seen | {class_fq}, direct_init=direct_init)
                     if parent is None or parent[1] not in ("fields", "dict"):
                         return None
                     if parent[1] == "dict":
@@ -874,7 +877,7 @@ class ProjectIndex:
         for b in bases:
             if b is None or b.kind == "builtin":
                 return None
-            parent = self.constructor_spec(b.fq, _seen | {class_fq})
+            parent = self.constructor_spec(b.fq, _seen | {class_fq}, direct_init=direct_init)
             if parent is None:
                 return None
             return parent
@@ -1003,7 +1006,22 @@ class _Deferred(list):
 
 
 def _call_site(row: list) -> CallSite:
-    return CallSite(*row)
+    call = CallSite(
+        line=row[0],
+        nargs=row[1],
+        kwnames=row[2],
+        star=row[3],
+        kwstar=row[4],
+        expects_error=row[5],
+        end_line=row[6],
+        result_use=row[7],
+        with_statement=row[8] if len(row) > 8 else "",
+    )
+    if len(row) > 9:
+        call.none_result_uses = [(kind, line) for kind, line in row[9]]
+    if len(row) > 10:
+        call.sequence_use = row[10]
+    return call
 
 
 def _name_call(row: list) -> NameCall:
@@ -1020,9 +1038,11 @@ def _module_from_dict(d: dict) -> Module:
     d = dict(d)
     d.setdefault("top_bound_lines", {})
     d["symbols"] = {k: Symbol(**{**v, "params": _spec(v.get("params"))}) for k, v in d["symbols"].items()}
+    d["module_lambdas"] = {name: _spec(spec) for name, spec in d["module_lambdas"].items()}
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
     d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
     d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
+    d["path_refs"] = _Deferred(d.get("path_refs", []), lambda n: NameUse(n[0], n[1]))
     d["hidden_loads"] = [HiddenUse(**h) for h in d["hidden_loads"]]
     d["early_loads"] = [EarlyUse(**h) for h in d.get("early_loads", [])]
     d["typed_attrs"] = [TypedAttr(**a) for a in d.get("typed_attrs", [])]
@@ -1074,7 +1094,8 @@ def _plain(value):
         return [value.name, value.line]
     if isinstance(value, CallSite):
         row = [value.line, value.nargs, list(value.kwnames), value.star, value.kwstar, value.expects_error]
-        return [*row, value.end_line, value.result_use, value.with_statement]
+        row += [value.end_line, value.result_use, value.with_statement, _plain(value.none_result_uses)]
+        return [*row, value.sequence_use]
     if isinstance(value, NameCall):
         return [value.callee, _plain(value.call), value.arg_type]
     if isinstance(value, MemberAccess):
@@ -1248,7 +1269,7 @@ def build_index(
         files = sorted(set(list_files(root, cfg)) | {p for p, s in overrides.items() if s is not None})
     else:
         files = sorted(p for p in staged_tree.blobs if not cfg.is_excluded(p))
-    py_files = [f for f in files if f.endswith(".py") and not (f in overrides and overrides[f] is None)]
+    py_files = [f for f in files if f.endswith(PYTHON_SUFFIXES) and not (f in overrides and overrides[f] is None)]
     text_files = [p for p in files if Path(p).suffix in _CONFIG_SUFFIXES or Path(p).name in _CONFIG_NAMES]
     if staged_tree is None:
         sources = _read_sources(root, py_files, overrides, cfg)

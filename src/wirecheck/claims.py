@@ -18,10 +18,13 @@ the object of the verb is checked ("Added retries to `fetch`" checks nothing abo
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import difflib
 import json
 import re
 import shlex
+import textwrap
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -70,10 +73,17 @@ class GitRun:
 
 
 @dataclass
+class CoverageReport:
+    percent: float | None  # None: a report in a format we cannot read a total from
+    after_last_edit: bool
+
+
+@dataclass
 class Evidence:
     files: list[FileDiff] = field(default_factory=list)
     test_runs: list[TestRun] | None = None  # None: no transcript, so unknown
     check_runs: list[CheckRun] | None = None  # linters and type checkers; None: unknown, as for tests
+    coverage_reports: list[CoverageReport] | None = None  # coverage totals in the session; None: no transcript
     git_runs: list[GitRun] | None = None  # git commit/push runs; None: no transcript, so unknown
     broken_callers: list[Finding] = field(default_factory=list)  # WC202/WC203 from the engine
     truncated: bool = False  # some patches are missing (very large PR)
@@ -167,6 +177,16 @@ _STASH = re.compile(r"\bgit\b[^;&|\n]*\sstash\b(?!\s+(?:list|show|drop|clear|pop
 _INSTALLS = {"install", "add", "sync", "lock", "uninstall", "remove", "ci"}
 _PACKAGE_MANAGERS = {"npm", "pnpm", "yarn", "bun", "uv", "poetry", "pipenv", "pdm", "cargo", "apt", "apt-get", "brew"}
 _RUN_PREFIXES = {"uv", "poetry", "pipenv", "pdm", "hatch", "pixi", "rye"}
+# Options whose value is the next word, before `run`, before the service, and before the command.
+_COMPOSE_VALUES = {
+    *("-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory"),
+    *("--ansi", "--parallel", "--progress"),
+}
+_COMPOSE_RUN_VALUES = {
+    *("-e", "--env", "--env-from-file", "-l", "--label", "--name", "-p", "--publish", "--pull", "-u", "--user"),
+    *("-v", "--volume", "-w", "--workdir", "--cap-add", "--cap-drop"),
+}
+_CONDA_RUN_VALUES = {"-n", "--name", "-p", "--prefix", "--cwd"}
 _SHELL_TOOLS = {"Bash", "PowerShell"}
 # Tools that can run a test suite where this transcript does not show it.
 _DELEGATES = re.compile(r"^(?:Task|Agent)$|^mcp__.*(?:run|exec|shell|bash|terminal|command|test)", re.I)
@@ -233,6 +253,32 @@ def _without_wrappers(args: list[str]) -> list[str]:
     return args
 
 
+def _after_options(args: list[str], with_value: set[str]) -> list[str]:
+    """What follows the leading options. `with_value` names those whose value is the next word."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] == "--":
+            return args[i + 1 :]
+        i += 2 if args[i] in with_value else 1
+    return args[i:]
+
+
+def _in_environment(args: list[str]) -> list[str]:
+    """The command that `docker compose run SERVICE` or `conda run -n NAME` starts, or [] for anything else."""
+    program = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe") if args else ""
+    if program == "conda" and args[1:2] == ["run"]:
+        return _after_options(args[2:], _CONDA_RUN_VALUES)
+    if program == "docker" and args[1:2] == ["compose"]:
+        args = args[1:]
+    elif program != "docker-compose":
+        return []
+    args = _after_options(args[1:], _COMPOSE_VALUES)
+    # With `--entrypoint` the words after the service are arguments of another program.
+    if args[:1] != ["run"] or any(a.split("=")[0] == "--entrypoint" for a in args):
+        return []
+    return _after_options(args[1:], _COMPOSE_RUN_VALUES)[1:]
+
+
 def _test_command(command: str) -> tuple[str, bool, bool] | None:
     """(runner, known, partial) when a shell command runs tests, or may run them (known=False)."""
     if not _TEST_WORD.search(command):
@@ -254,6 +300,10 @@ def _test_command(command: str) -> tuple[str, bool, bool] | None:
                 return inner
             maybe, args = inner or maybe, []
         if args and not _DRY_RUN.intersection(args):
+            if inside := _in_environment(args):
+                inner = _test_command(shlex.join(inside))
+                if inner and inner[1]:
+                    return inner
             args[0] = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
             line = " ".join(args)
             if match := _TEST_CMD.match(line):
@@ -771,9 +821,12 @@ def quiet_subagent(session: str | Path, agent: str) -> bool:
     return True
 
 
-def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None, list[CheckRun] | None]:
+def read_task(
+    path: str | Path,
+) -> tuple[str, list[FileDiff], list[TestRun] | None, list[CheckRun] | None, list[CoverageReport] | None]:
     """Read the last task in one pass. Incomplete logs cannot prove that no tests or linters ran."""
-    return _read_task(path)[:4]
+    report, edits, runs, checks, _shell_edit, _prompts, reports = _read_task(path)
+    return report, edits, runs, checks, reports
 
 
 def _read_task(
@@ -793,6 +846,8 @@ def _read_task(
     results: dict[str, bool | None] = {}
     checks: dict[str, tuple[int, dict[str, tuple[bool, bool]]]] = {}
     check_output: dict[str, str] = {}
+    shells: dict[str, int] = {}  # every command of the session, to read a coverage report out of its output
+    coverage: list[tuple[int, float | None]] = []  # position, percentage
     failed_edits: set[str] = set()
     incomplete = False
     has_prompt = False
@@ -827,7 +882,7 @@ def _read_task(
         if not settled(path, agent, folder):
             return
         try:
-            _, sub_edits, sub_runs, _, sub_shell_edit, sub_prompts = _read_task(subagent_log(path, agent), True)
+            _, sub_edits, sub_runs, _, sub_shell_edit, sub_prompts, _ = _read_task(subagent_log(path, agent), True)
         except OSError:
             return  # no log: what it ran stays unknown
         if sub_runs is None or sub_prompts != 1:  # a resumed subagent may have run more after it answered
@@ -902,6 +957,8 @@ def _read_task(
                 results.clear()
                 checks.clear()
                 check_output.clear()
+                shells.clear()
+                coverage.clear()
                 failed_edits.clear()
                 continue
             if role == "assistant":
@@ -929,6 +986,7 @@ def _read_task(
                             acting.add(tid)
                     elif name in _SHELL_TOOLS:
                         command = str(inp.get("command") or "")
+                        shells[tid] = i
                         if _SHELL_EDIT.search(command) or _written(command):
                             shell_edit = i
                             activity.append(i)
@@ -962,6 +1020,13 @@ def _read_task(
                     if tid in calls and not _DELEGATES.search(calls[tid][1]):  # a subagent's word is not a test log
                         text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
                         results[tid] = _test_outcome(text, bool(c.get("is_error")), calls[tid][2])
+                        # A test run can print the total even when fail_under stopped it.
+                        if _COVERAGE_OUTPUT.search(text):
+                            coverage.append((calls[tid][0], _coverage_percent(text)))
+                    elif tid in shells:  # any other command can print it too: `coverage report`, `make coverage`
+                        text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
+                        if _COVERAGE_OUTPUT.search(text):
+                            coverage.append((shells[tid], _coverage_percent(text)))
                     elif (
                         tid in calls
                         and tid in handoffs
@@ -1015,6 +1080,7 @@ def _read_task(
             ok = None
         runs.append(TestRun(cmd, ok, pos > last_edit, partial))
     check_runs = _check_runs(checks, check_output, last_checked_edit, shell_edit)
+    reports = [CoverageReport(percent, pos > last_edit) for pos, percent in coverage]
     return (
         report,
         list(edits.values()),
@@ -1022,7 +1088,22 @@ def _read_task(
         None if incomplete or (not has_prompt and not check_runs) else check_runs,
         shell_edit >= 0,
         prompts,
+        None if incomplete or (not has_prompt and not reports) else reports,
     )
+
+
+_COVERAGE_TABLE = re.compile(r"^TOTAL\b[^\n]*?(\d{1,3}(?:\.\d+)?)%\s*$", re.MULTILINE)
+_COVERAGE_TOTAL = re.compile(r"(?:total|overall)\s+coverage\b[^%\n]{0,24}?(\d{1,3}(?:\.\d+)?)\s*%", re.I)
+
+# Any coverage number, also from Go, Jest or Tarpaulin, whose totals `_coverage_percent` does not read.
+_COVERAGE_OUTPUT = re.compile(r"^TOTAL\b.*\d\s*%|^All files\s*\||^(?=.*\bcover).*\d\s*%", re.MULTILINE | re.I)
+
+
+def _coverage_percent(output: str) -> float | None:
+    """The coverage total a command printed: a `coverage report` table or pytest-cov's summary."""
+    found = [(m.start(), float(m.group(1))) for m in _COVERAGE_TABLE.finditer(output)]
+    found += [(m.start(), float(m.group(1))) for m in _COVERAGE_TOTAL.finditer(output)]
+    return max(found)[1] if found else None
 
 
 def _check_runs(
@@ -1120,6 +1201,20 @@ _DOCS = re.compile(
 )
 _DOCS_PASSIVE = re.compile(
     r"^\W*(README|readme|CHANGELOG|changelog|docstrings?|documentation|docs)\b[^.]{0,40}?\b(updated|added|extended|revised)\b",
+    re.IGNORECASE,
+)
+_TYPE_HINTS = re.compile(
+    rf"\b({_ADD})\b\s+"
+    r"(?:(?:return|parameter|param|argument|arg)\s+)?type\s+(?:hints?|annotations?)\b"
+    # "type hint support", "type hints section": about something else than an annotation
+    r"(?!\s+(?:support|docs?|documentation|sections?|guides?|tests?|check\w*|pars\w+|coverage|claims?|rules?)\b)"
+    r"(?:\s+(?:to|for|on)\s+`([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)`(?:\(\))?)?",
+    re.IGNORECASE,
+)
+_TYPE_HINTS_PASSIVE = re.compile(
+    r"^\W*(?:(?:return|parameter|param|argument|arg)\s+)?type\s+(?:hints?|annotations?)\s+"
+    r"(?:were|have\s+been|are)\s+(?:added|introduced|included|implemented|written|created)\b"
+    r"(?:\s+(?:to|for|on)\s+`([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)`(?:\(\))?)?",
     re.IGNORECASE,
 )
 _EXTS = (
@@ -1491,6 +1586,57 @@ def _only_files_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return [Claim("only_files", no, st, verb="only", target=", ".join(deduped))]
 
 
+# Only a clause that is about nothing else gives the total: not "the parser has 100% line coverage" or "increased 5%".
+_COVERAGE_CLAIM = re.compile(
+    r"(?:^|[,;:.(]|\b(?:and|but|so)\b)[\s*_-]*(?:(?:the|our|total|overall|project|now|we|have)\s+){0,4}"
+    r"(?:(?:(?:test|code|line)\s+)?coverage\s*"
+    r"(?:(?:is|are|now|at|stands|sits|reached|hit|:)\s*|(?:is|went|rose|increased|grew)\s+(?:up\s+)?to\s+){0,4}"
+    r"(\d{1,3}(?:\.\d+)?)\s*%"
+    r"|(\d{1,3}(?:\.\d+)?)\s*%\s*(?:test|code|line)\s+coverage)"
+    r"(?=\s*(?:now|overall|in\s+total)?\s*(?:[.,;!)]|$|\b(?:and|but|so)\b))",
+    re.IGNORECASE,
+)
+# A wish, a target or a plan: "coverage should reach 95%", "we aim for 95%".
+_COVERAGE_PLAN = re.compile(
+    r"\b(should|could|would|will|aim|target|goal|expect\w*|must|need(?:s|ed)?\s+to|plan\w*|want|"
+    r"at least|minimum|threshold|reach|get\s+to|raise|until|if|once|when)\b",
+    re.IGNORECASE,
+)
+
+
+# A number about one file, module, branch or diff is not the total a command printed.
+_COVERAGE_SCOPE = re.compile(
+    r"\b(?:branch|diff|module|file|package|folder|function|method|class)\s+coverage\b"
+    r"|\bcoverage\s+(?:of|for)\b"
+    r"|\b(?:modules?|files?|packages?|functions?|methods?)\b"
+    r"|[\w.-]+/[\w./-]+"
+    r"|\b\w+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|rb|java|kt|c|h|cpp|cs|php|swift|sh|sql|toml|ya?ml|json|md)\b",
+    re.IGNORECASE,
+)
+# A number that was true earlier says nothing about the session's last report.
+_COVERAGE_PAST = re.compile(r"\b(?:was|were|had|used to|previously|before|earlier)\b", re.IGNORECASE)
+
+
+def _coverage_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """A coverage number the report states for the project, as a claim about the session's last report."""
+    text = st.replace("`", "").replace("**", "")
+    if _COVERAGE_SCOPE.search(text) or _COVERAGE_PAST.search(text):
+        return []
+    out: list[Claim] = []
+    for m in _COVERAGE_CLAIM.finditer(text):
+        number = next((g for g in m.groups() if g), "")
+        if not number or float(number) > 100:
+            continue
+        before = text[: m.start()]
+        clause = re.split(r"[,;:(]|\s[\u2013\u2014-]\s|\b(?:and|but|so)\b", before)[-1]
+        if _COVERAGE_PLAN.search(clause) or _NOT_DONE_YET.search(clause):
+            continue
+        if negation and _NEGATION.search(clause):
+            continue
+        out.append(Claim("coverage", no, st, target=number))
+    return out
+
+
 def _dep_verb(word: str) -> str:
     low = word.lower()
     if low.startswith("pin"):
@@ -1634,6 +1780,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(version_claim)
         for check_claim in _check_claims_in(no, st, negation=negation):
             add(check_claim)
+        for coverage_claim in _coverage_claims_in(no, st, negation=negation):
+            add(coverage_claim)
         for format_claim in _format_claims_in(no, st, negation=negation):
             add(format_claim)
         for git_claim in _git_claims_in(no, st, negation=negation):
@@ -1658,6 +1806,13 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             m = _DOCS_PASSIVE.match(st)
             if m:
                 add(Claim("docs", no, st, verb="add", target=m.group(1).lower()))
+        m = _TYPE_HINTS.search(st)
+        if m:
+            add(Claim("type_hints", no, st, verb="add", target=(m.group(2) or "").strip()))
+        else:
+            m = _TYPE_HINTS_PASSIVE.match(st)
+            if m:
+                add(Claim("type_hints", no, st, verb="add", target=(m.group(1) or "").strip()))
         verb_m = re.match(
             rf"^(?:I\s+|We\s+|This PR\s+|This change\s+)?({_ADD}|{_CHANGE}|{_REMOVE}|{_RENAME})\b(.*)$",
             st,
@@ -1710,7 +1865,7 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             ):
                 continue  # "Removed `x.py` debug print" is about something in the file
             add(Claim("file", no, st, verb=verb, target=p))
-        if verb in ("add", "remove"):
+        if verb in ("add", "remove") and not _TYPE_HINTS.search(st):
             for tok in _code_objects(rest):
                 if verb == "add" and (option := _cli_option(tok)):
                     add(Claim("cli_option", no, st, verb=verb, target=option))
@@ -1734,6 +1889,8 @@ _TEST_DEF = re.compile(
     r"^\s*TEST(?:_F)?\s*\(\s*\w+\s*,\s*\w+\s*\)|"
     r"^\s*(?:it|test)\.(?:only|skip)\s*\(\s*['\"`]"
 )
+_TYPE_HINT_DEF = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*[(\[]")
+_ANNOTATION_PART = re.compile(r"->|\w\s*:\s*[A-Za-z_'\"]")  # one line of a longer signature
 _PARAM = re.compile(r"parametrize|pytest\.param|\.each\b|@ParameterizedTest|subTest|test_cases|cases\s*=")
 # Python doctest prompts in source files can provide executable examples.
 _PY_DOCTEST = re.compile(r"^\s*>>>(?:\s|$)")
@@ -2307,6 +2464,19 @@ def _verify_format(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
 
 def verify(claim: Claim, ev: Evidence) -> Verdict:
     files = ev.files
+    if claim.kind == "coverage":
+        if ev.coverage_reports is None:
+            return Verdict(claim, "unknown", "there is no session transcript to check it against")
+        if not ev.coverage_reports:
+            return Verdict(claim, "unbacked", "the session ran no coverage report")
+        readable = [r.percent for r in ev.coverage_reports if r.percent is not None]
+        if not readable:
+            return Verdict(claim, "unknown", "the total of the coverage report could not be read")
+        last = readable[-1]
+        decimals = len(claim.target.partition(".")[2])
+        if f"{last:.{decimals}f}" == f"{float(claim.target):.{decimals}f}":
+            return Verdict(claim, "backed", f"the last coverage report shows {last:g}%")
+        return Verdict(claim, "contradicted", f"the last coverage report shows {last:g}%, not {claim.target}%")
     if claim.kind == "tests":
         test_files = [f for f in files if _TEST_PATH.search(f.path) and (f.added or f.status == "added")]
         # Rust unit tests live in the source file, not under a test path (issue #112):
@@ -2502,6 +2672,106 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             f = ev.broken_callers[0]
             return Verdict(claim, "contradicted", f"{f.path}:{f.line} {f.message}")
         return Verdict(claim, "unknown", "no broken caller found")
+    if claim.kind == "type_hints":
+        target = claim.target.removesuffix("()").rsplit(".", 1)[-1] if claim.target else ""
+        uncertain = ev.truncated
+        saw_target = False
+        has_python = False
+
+        for f in files:
+            if not f.added:
+                continue
+
+            if not f.path.lower().endswith((".py", ".pyi")):
+                if not f.path.lower().endswith((".md", ".rst", ".txt", ".adoc")):
+                    uncertain = True
+                continue
+
+            has_python = True
+            lines = f.added
+
+            for i, line in enumerate(lines):
+                if m := _TYPE_HINT_DEF.match(line):
+                    name = m.group(1)
+                    if target and name != target:
+                        continue
+
+                    saw_target = True
+                    func = None
+
+                    for end in range(i + 1, min(len(lines), i + 100) + 1):
+                        if end > i + 1 and _TYPE_HINT_DEF.match(lines[end - 1]):
+                            break  # the rest of the signature is not in the added lines
+                        signature = textwrap.dedent("\n".join(lines[i:end]))
+                        for body in ("\n    pass\n", ""):  # without a body: `def f(x: int): ...`
+                            with contextlib.suppress(SyntaxError):
+                                tree = ast.parse(signature + body)
+                                if tree.body and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                    func = tree.body[0]
+                                    break
+                        if func is not None:
+                            break
+
+                    if func is None:
+                        uncertain = True
+                        continue
+
+                    args = func.args
+                    params = [
+                        *args.posonlyargs,
+                        *args.args,
+                        *args.kwonlyargs,
+                    ]
+
+                    if args.vararg:
+                        params.append(args.vararg)
+                    if args.kwarg:
+                        params.append(args.kwarg)
+
+                    if func.returns is not None or any(arg.annotation is not None for arg in params):
+                        return Verdict(claim, "backed", f"type hints added to `{name}` in `{f.path}`")
+
+                elif m := re.match(r"^(\s*)class\s+([A-Za-z_]\w*)\b", line):
+                    name = m.group(2)
+                    if target and name != target:
+                        continue
+
+                    saw_target = True
+                    indent = len(m.group(1))
+
+                    for part in lines[i + 1 :]:
+                        if not part.strip():
+                            continue
+
+                        level = len(part) - len(part.lstrip())
+                        if level <= indent:
+                            break
+
+                        try:
+                            tree = ast.parse(part.strip())
+                        except SyntaxError:
+                            uncertain = True
+                            continue
+
+                        if any(isinstance(node, ast.AnnAssign) for node in tree.body):
+                            return Verdict(claim, "backed", f"type annotation added to `{name}` in `{f.path}`")
+
+                else:
+                    try:
+                        tree = ast.parse(line.strip())
+                    except SyntaxError:
+                        uncertain = uncertain or bool(_ANNOTATION_PART.search(line))
+                        continue
+
+                    for node in tree.body:
+                        if isinstance(node, ast.AnnAssign):
+                            name = node.target.id if isinstance(node.target, ast.Name) else ""
+                            if not target or name == target:
+                                return Verdict(claim, "backed", f"type annotation added in `{f.path}`")
+
+        if uncertain or not has_python or (target and not saw_target):
+            return Verdict(claim, "unknown", "the added lines do not establish whether type hints were added")
+        return Verdict(claim, "unbacked", "no matching type annotations found in added lines")
     if claim.kind == "dependency":
         return _verify_dependency(claim, ev)
     if claim.kind == "no_deps":
@@ -2531,8 +2801,10 @@ _LABEL = {
     "format_run": "a formatter ran",
     "git_action": "changes were committed or pushed",
     "compat": "nothing breaks",
+    "type_hints": "type hints were added",
     "dependency": "a dependency version was changed",
     "no_deps": "no dependency was added",
+    "coverage": "coverage is at that number",
 }
 
 
@@ -2561,6 +2833,8 @@ def _claim_subject(claim: Claim) -> str:
         return f"symbol:{claim.verb}:{claim.target}"
     if claim.kind == "cli_option":
         return f"cli_option:{claim.verb}:{claim.target}"
+    if claim.kind == "coverage":
+        return f"coverage:{claim.target}"
     if claim.kind == "version":
         return f"version:{claim.target}"
     if claim.kind == "dependency":

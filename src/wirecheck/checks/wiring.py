@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from collections.abc import Iterator
 from pathlib import PurePosixPath
 
+from ..gitdiff import PYTHON_SUFFIXES
+from ..index import ProjectIndex
 from ..model import Finding, Module, Severity, Symbol
 from . import CheckContext, finding, location
 
@@ -107,7 +110,7 @@ def _missed_hub(ctx: CheckContext, m: Module):
     if hub is None or m.name in _imports_of(ctx.index.modules.get(hub.hub_module)):
         return None
     idx = ctx.index
-    if any(i in idx.modules and not idx.modules[i].is_test for i in idx.importers_of(m.name)):
+    if _application_imports(idx, idx.importers_of(m.name)):
         return None  # used directly by other code: a helper, not a plugin
     return hub
 
@@ -117,14 +120,34 @@ _KNOWN_ROUTER_CONSTRUCTORS = frozenset(
 )
 _KNOWN_ROUTER_NAMES = frozenset({"app", "router", "bp", "blueprint", "api"})
 _HTTP_DECORATOR_METHODS = frozenset({"get", "post", "put", "delete", "patch", "options", "head", "route"})
+# FastAPI keywords that describe the operation or its response. They do not
+# change which request matches the route, so duplicates still count.
+_IGNORED_ROUTE_KEYWORDS = frozenset(
+    {
+        "tags",
+        "response_model",
+        "status_code",
+        "summary",
+        "description",
+        "name",
+        "dependencies",
+        "deprecated",
+        "include_in_schema",
+    }
+)
 
 
 def _extract_route_methods(method: str, keywords: list[object]) -> frozenset[str] | None:
     """Return normalized HTTP methods for a route decorator, or None if uncomparable."""
     import ast
 
+    methods: frozenset[str] | None = None
     for kw in keywords:
+        if kw.arg in _IGNORED_ROUTE_KEYWORDS:
+            continue
         if kw.arg != "methods":
+            # Anything else (Flask host/subdomain/defaults/websocket, an
+            # unknown keyword, **kwargs) may change matching: stay silent.
             return None
         if not isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
             return None
@@ -133,7 +156,11 @@ def _extract_route_methods(method: str, keywords: list[object]) -> frozenset[str
             if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
                 return None
             items.append(elt.value.upper())
-        return frozenset(items) if items else None
+        if not items:
+            return None
+        methods = frozenset(items)
+    if methods is not None:
+        return methods
     if method == "route":
         return frozenset({"GET"})
     return frozenset({method.upper()})
@@ -262,13 +289,18 @@ def missed_registrations(ctx: CheckContext) -> Iterator[Finding]:
         )
 
 
+def _application_imports(idx: ProjectIndex, importers: set[str]) -> bool:
+    """Whether code other than tests is among the importers: a module, or a script such as `gui.pyw`."""
+    return any((mod := idx.resolve(name)) is not None and not mod.is_test for name in importers)
+
+
 def _unwired_kind(ctx: CheckContext, m: Module) -> str:
     """'none' (nothing imports it), 'tests' (only tests do) or '' (wired or unknowable)."""
     idx = ctx.index
     if idx.config_mentions(m.name) or _dynamic_discovery_near(ctx, m):
         return ""
     importers = idx.importers_of(m.name)
-    if any(i in idx.modules and not idx.modules[i].is_test for i in importers):
+    if _application_imports(idx, importers):
         return ""
     return "tests" if importers else "none"
 
@@ -291,7 +323,7 @@ def _sibling_wiring(ctx: CheckContext, m: Module) -> tuple[int, int]:
             continue
         total += 1
         importers = idx.importers_of(other.name)
-        if idx.config_mentions(other.name) or any(i in idx.modules and not idx.modules[i].is_test for i in importers):
+        if idx.config_mentions(other.name) or _application_imports(idx, importers):
             wired += 1
     return total, wired
 
@@ -342,13 +374,53 @@ def _reported_modules(ctx: CheckContext) -> set[str]:
     return {m.name for m in _new_library_modules(ctx) if _missed_hub(ctx, m) is not None or _unwired_kind(ctx, m)}
 
 
+def _unused_added_parameters(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    base = ctx.base_modules.get(m.path)
+    if base is None:
+        return
+    for sym in m.symbols.values():
+        old = base.symbols.get(sym.qualname)
+        if old is None or old.kind != sym.kind:
+            continue
+        added = [name for name in sym.unread_parameters if name not in old.parameter_lines]
+        if not added:
+            continue
+        if sym.kind == "method":
+            owner = sym.qualname.rsplit(".", 1)[0]
+            idx, cls = ctx.index, f"{m.name}.{owner}"
+            if any((info := idx.class_info(d)) and sym.name in info[1].methods for d in idx.descendants(cls)):
+                continue  # a subclass may read it
+            bases = idx.class_bases(cls)
+            if any(
+                parent is None
+                or (
+                    hasattr(getattr(builtins, parent.fq, None), sym.name)
+                    if parent.kind == "builtin"
+                    else ctx.index.class_has_member(parent.fq, sym.name) is not False
+                )
+                for parent in bases
+            ):
+                continue
+        for name in added:
+            yield finding(
+                "WC301",
+                Severity.INFO,
+                m,
+                sym.parameter_lines[name],
+                f"new parameter `{name}` is never read in `{sym.qualname}`",
+                f"Use `{name}` in `{sym.qualname}` or remove it from the signature at {location(sym)}.",
+                sym.qualname,
+            )
+
+
 def orphan_symbols(ctx: CheckContext) -> Iterator[Finding]:
-    """WC301: new top-level functions and classes that nothing uses."""
+    """WC301: unused new functions, classes and parameters."""
     cfg = ctx.config
     skip = _reported_modules(ctx)
     for m in ctx.changed_modules():
         if not ctx.is_library(m) or m.name in skip:
             continue
+        yield from _unused_added_parameters(ctx, m)
         for sym in ctx.new_symbols(m):
             if sym.kind not in ("function", "class") or sym.is_dunder or sym.name in _ENTRY_NAMES:
                 continue
@@ -731,7 +803,7 @@ def _missing_env_example_vars(ctx: CheckContext) -> Iterator[Finding]:
     template_vars_cache: dict[str, set[str]] = {}
     base_vars: set[str] = set()
     for rel, base_src in ctx.changes.base_sources.items():
-        if rel.endswith(".py") and base_src:
+        if rel.endswith(PYTHON_SUFFIXES) and base_src:
             base_vars.update(name for _, name in _required_environ_reads(base_src))
 
     for m in ctx.changed_modules():
@@ -788,7 +860,7 @@ def co_change_missed(ctx: CheckContext) -> Iterator[Finding]:
         partner = rule.consequent
         if partner in touched or not ctx.index.has_file(partner) or rule.antecedent in ctx.changes.new_files:
             continue
-        code = partner.endswith(".py")
+        code = partner.endswith(PYTHON_SUFFIXES)
         yield finding(
             "WC304",
             Severity.WARNING if code else Severity.INFO,
